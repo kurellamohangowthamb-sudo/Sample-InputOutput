@@ -1,0 +1,701 @@
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <numeric>
+#include <random>
+#include <vector>
+
+using namespace std;
+
+static constexpr double EPS = 1e-8;
+
+struct Packet {
+    double weight = 0.0;
+    double value = 0.0;
+};
+
+struct City {
+    double x = 0.0;
+    double y = 0.0;
+};
+
+struct Village {
+    double x = 0.0;
+    double y = 0.0;
+    long long people = 0;
+};
+
+struct Helicopter {
+    int home = 0;
+    double capacity = 0.0;
+    double distanceCapacity = 0.0;
+    double fixedCost = 0.0;
+    double alpha = 0.0;
+};
+
+struct Visit {
+    int village = -1;
+    array<long long, 3> drop = {0, 0, 0};
+};
+
+struct Trip {
+    array<long long, 3> pickup = {0, 0, 0};
+    vector<Visit> visits;
+    double distance = 0.0;
+};
+
+struct Solution {
+    vector<vector<Trip>> trips;
+    double score = 0.0;
+};
+
+double totalTimeMinutes = 0.0;
+double Dmax = 0.0;
+array<Packet, 3> packets;
+vector<City> cities;
+vector<Village> villages;
+vector<Helicopter> helicopters;
+
+double distanceXY(double x1, double y1, double x2, double y2) {
+    double dx = x2 - x1;
+    double dy = y2 - y1;
+    return hypot(dx, dy);
+}
+
+double cityVillageDistance(int cityId, int villageId) {
+    return distanceXY(cities[cityId].x, cities[cityId].y,
+                      villages[villageId].x, villages[villageId].y);
+}
+
+double routeDistance(int helicopterId, const vector<int>& route) {
+    const Helicopter& helicopter = helicopters[helicopterId];
+    const City& home = cities[helicopter.home];
+    double result = 0.0;
+    double previousX = home.x;
+    double previousY = home.y;
+
+    for (int villageId : route) {
+        result += distanceXY(previousX, previousY,
+                             villages[villageId].x, villages[villageId].y);
+        previousX = villages[villageId].x;
+        previousY = villages[villageId].y;
+    }
+
+    result += distanceXY(previousX, previousY, home.x, home.y);
+    return result;
+}
+
+double villageCredit(int villageId,
+                     const array<long long, 3>& delivered) {
+    long long wet = min(delivered[1],
+                        9LL * villages[villageId].people);
+    long long mealLimit = 9LL * villages[villageId].people;
+    long long dryLimit = max(0LL, mealLimit - wet);
+    long long dry = min(delivered[0], dryLimit);
+    long long other = min(delivered[2], villages[villageId].people);
+    return wet * packets[1].value + dry * packets[0].value
+         + other * packets[2].value;
+}
+
+array<long long, 3> maxPickup(const array<long long, 3>& delivered,
+                              int villageId,
+                              double capacity) {
+    array<long long, 3> result = {0, 0, 0};
+    long long mealLimit = 9LL * villages[villageId].people;
+    long long mealsDelivered = delivered[0] + delivered[1];
+
+    result[0] = mealLimit - mealsDelivered;
+    result[0] = max(0LL, result[0]);
+    result[1] = result[0];
+    result[2] = villages[villageId].people - delivered[2];
+    result[2] = max(0LL, result[2]);
+
+    if (packets[0].weight > EPS) {
+        result[0] = min(result[0],
+            (long long)floor((capacity + EPS) / packets[0].weight));
+    }
+    if (packets[1].weight > EPS) {
+        result[1] = min(result[1],
+            (long long)floor((capacity + EPS) / packets[1].weight));
+    }
+    if (packets[2].weight > EPS) {
+        result[2] = min(result[2],
+            (long long)floor((capacity + EPS) / packets[2].weight));
+    }
+    return result;
+}
+
+double helicopterCumulativeDistance(int helicopterId,
+                                    const vector<vector<Trip>>& trips) {
+    double result = 0.0;
+    for (const Trip& trip : trips[helicopterId]) {
+        result += trip.distance;
+    }
+    return result;
+}
+
+double calculateScore(const Solution& solution) {
+    vector<array<long long, 3>> delivered(villages.size());
+
+    double totalDeliveryValue = 0.0;
+    double totalCost = 0.0;
+
+    for (int h = 0; h < (int)helicopters.size(); ++h) {
+        for (const Trip& trip : solution.trips[h]) {
+            for (const Visit& visit : trip.visits) {
+                for (int t = 0; t < 3; ++t) {
+                    delivered[visit.village][t] += visit.drop[t];
+                }
+            }
+            totalCost += helicopters[h].fixedCost
+                       + helicopters[h].alpha * trip.distance;
+        }
+    }
+
+    for (int v = 0; v < (int)villages.size(); ++v) {
+        totalDeliveryValue += villageCredit(v, delivered[v]);
+    }
+
+    return totalDeliveryValue - totalCost;
+}
+
+bool validateSolution(const Solution& solution);
+
+bool allocateVisit(int villageId,
+                   const array<long long, 3>& delivered,
+                   double remainingCapacity,
+                   array<long long, 3>& drop) {
+    drop = {0, 0, 0};
+    if (remainingCapacity <= EPS) return false;
+
+    long long mealLimit = 9LL * villages[villageId].people;
+    long long mealRemaining = mealLimit - delivered[0] - delivered[1];
+    mealRemaining = max(0LL, mealRemaining);
+    long long otherRemaining = villages[villageId].people - delivered[2];
+    otherRemaining = max(0LL, otherRemaining);
+
+    if (mealRemaining == 0 && otherRemaining == 0) return false;
+
+    array<long long, 3> bestDrop = {0, 0, 0};
+    double before = villageCredit(villageId, delivered);
+    double bestIncrement = 0.0;
+    bool found = false;
+
+    long long otherMax = otherRemaining;
+    if (packets[2].weight > EPS) {
+        otherMax = min(otherMax,
+            (long long)floor((remainingCapacity + EPS) / packets[2].weight));
+    }
+
+    for (long long other = 0; other <= otherMax; ++other) {
+        double usedForOther = (double)other * packets[2].weight;
+        if (usedForOther > remainingCapacity + EPS) break;
+
+        double mealCapacity = remainingCapacity - usedForOther;
+        if (mealCapacity < -EPS) continue;
+
+        long long wetMax = mealRemaining;
+        if (packets[1].weight > EPS) {
+            wetMax = min(wetMax,
+                (long long)floor((mealCapacity + EPS) / packets[1].weight));
+        }
+
+        for (long long wet = 0; wet <= wetMax; ++wet) {
+            double usedByWet = (double)wet * packets[1].weight;
+            if (usedByWet > mealCapacity + EPS) continue;
+
+            double dryCapacity = mealCapacity - usedByWet;
+            long long dryMax = mealRemaining - wet;
+            if (packets[0].weight > EPS) {
+                dryMax = min(dryMax,
+                    (long long)floor((dryCapacity + EPS) / packets[0].weight));
+            } else if (dryCapacity >= -EPS) {
+                dryMax = mealRemaining - wet;
+            }
+
+            for (long long dry = 0; dry <= dryMax; ++dry) {
+                double weight = usedForOther + usedByWet
+                              + (double)dry * packets[0].weight;
+                if (weight > remainingCapacity + EPS) continue;
+                if (dry + wet == 0 && other == 0) continue;
+
+                array<long long, 3> candidateDelivered = delivered;
+                candidateDelivered[0] += dry;
+                candidateDelivered[1] += wet;
+                candidateDelivered[2] += other;
+                double after = villageCredit(villageId, candidateDelivered);
+                double increment = after - before;
+                long long count = dry + wet + other;
+                long long bestCount = bestDrop[0] + bestDrop[1] + bestDrop[2];
+
+                if (!found ||
+                    increment > bestIncrement + EPS ||
+                    (fabs(increment - bestIncrement) <= EPS &&
+                     (count > bestCount ||
+                      (count == bestCount &&
+                       wet > bestDrop[1])))) {
+                    found = true;
+                    bestIncrement = increment;
+                    bestDrop = {dry, wet, other};
+                }
+            }
+        }
+    }
+
+    if (!found || bestIncrement <= EPS) return false;
+    drop = bestDrop;
+    return true;
+}
+
+bool makeTrip(int helicopterId,
+              const vector<int>& route,
+              const vector<array<long long, 3>>& deliveredBefore,
+              Trip& trip) {
+    trip = Trip();
+    if (route.empty()) return false;
+
+    double distance = routeDistance(helicopterId, route);
+    if (distance > helicopters[helicopterId].distanceCapacity + EPS) {
+        return false;
+    }
+
+    double remainingCapacity = helicopters[helicopterId].capacity;
+    vector<array<long long, 3>> delivered = deliveredBefore;
+
+    for (int villageId : route) {
+        Visit visit;
+        visit.village = villageId;
+        if (allocateVisit(villageId, delivered[villageId],
+                          remainingCapacity, visit.drop)) {
+            double weight = 0.0;
+            for (int t = 0; t < 3; ++t) {
+                weight += (double)visit.drop[t] * packets[t].weight;
+                trip.pickup[t] += visit.drop[t];
+                delivered[villageId][t] += visit.drop[t];
+            }
+            if (weight <= remainingCapacity + EPS) {
+                remainingCapacity -= weight;
+                trip.visits.push_back(visit);
+            } else {
+                trip.pickup = {0, 0, 0};
+                return false;
+            }
+        }
+    }
+
+    if (trip.visits.empty()) return false;
+    trip.distance = distance;
+    return true;
+}
+
+vector<array<long long, 3>> getDelivered(const Solution& solution) {
+    vector<array<long long, 3>> delivered(villages.size());
+    for (const vector<Trip>& helicopterTrips : solution.trips) {
+        for (const Trip& trip : helicopterTrips) {
+            for (const Visit& visit : trip.visits) {
+                for (int t = 0; t < 3; ++t) {
+                    delivered[visit.village][t] += visit.drop[t];
+                }
+            }
+        }
+    }
+    return delivered;
+}
+
+bool canAddTrip(const Solution& solution,
+                int helicopterId,
+                const Trip& trip) {
+    if (trip.visits.empty()) return false;
+    double cumulative = 0.0;
+    for (const Trip& existing : solution.trips[helicopterId]) {
+        cumulative += existing.distance;
+    }
+    if (cumulative + trip.distance > Dmax + EPS) return false;
+
+    for (const Visit& visit : trip.visits) {
+        for (int t = 0; t < 3; ++t) {
+            if (visit.drop[t] < 0) return false;
+            if (visit.drop[t] > trip.pickup[t]) return false;
+        }
+    }
+
+    double pickupWeight = 0.0;
+    for (int t = 0; t < 3; ++t) {
+        pickupWeight += (double)trip.pickup[t] * packets[t].weight;
+    }
+    if (pickupWeight > helicopters[helicopterId].capacity + EPS) return false;
+    return true;
+}
+
+Solution generateInitialSolution() {
+    Solution solution;
+    solution.trips.assign(helicopters.size(), {});
+    solution.score = calculateScore(solution);
+
+    auto searchStart = chrono::steady_clock::now();
+    double seconds = min(20.0, totalTimeMinutes * 60.0 * 0.95);
+    seconds = max(0.0, seconds);
+    auto deadline = searchStart
+        + chrono::duration_cast<chrono::steady_clock::duration>(
+              chrono::duration<double>(seconds));
+
+    bool improved = true;
+    while (improved && chrono::steady_clock::now() < deadline) {
+        improved = false;
+        Solution best = solution;
+
+        for (int h = 0; h < (int)helicopters.size(); ++h) {
+            if (chrono::steady_clock::now() >= deadline) break;
+            for (int a = 0; a < (int)villages.size(); ++a) {
+                vector<int> route = {a};
+                vector<array<long long, 3>> delivered = getDelivered(solution);
+                Trip trip;
+                if (!makeTrip(h, route, delivered, trip)) continue;
+                if (!canAddTrip(solution, h, trip)) continue;
+
+                Solution candidate = solution;
+                candidate.trips[h].push_back(trip);
+                candidate.score = calculateScore(candidate);
+                if (candidate.score > best.score + EPS) {
+                    best = move(candidate);
+                    improved = true;
+                }
+
+                for (int b = 0; b < (int)villages.size(); ++b) {
+                    if (a == b) continue;
+                    route = {a, b};
+                    delivered = getDelivered(solution);
+                    if (!makeTrip(h, route, delivered, trip)) continue;
+                    if (!canAddTrip(solution, h, trip)) continue;
+
+                    candidate = solution;
+                    candidate.trips[h].push_back(trip);
+                    candidate.score = calculateScore(candidate);
+                    if (candidate.score > best.score + EPS) {
+                        best = move(candidate);
+                        improved = true;
+                    }
+                }
+            }
+        }
+        if (improved) solution = move(best);
+    }
+
+    solution.score = calculateScore(solution);
+    return solution;
+}
+
+Solution copyWithRandomNeighbour(const Solution& current,
+                                 mt19937& rng) {
+    Solution neighbour = current;
+    neighbour.trips.resize(helicopters.size());
+    if (neighbour.trips.empty() ||
+        helicopters.empty() ||
+        villages.empty()) {
+        return neighbour;
+    }
+    vector<array<long long, 3>> delivered = getDelivered(current);
+
+    uniform_int_distribution<int> helicopterDist(
+        0, (int)helicopters.size() - 1);
+    uniform_int_distribution<int> villageDist(
+        0, (int)villages.size() - 1);
+
+    int moveType = uniform_int_distribution<int>(0, 4)(rng);
+
+    if (moveType == 0) {
+        int h = helicopterDist(rng);
+        if (!neighbour.trips[h].empty()) {
+            uniform_int_distribution<int> tripDist(
+                0, (int)neighbour.trips[h].size() - 1);
+            neighbour.trips[h].erase(
+                neighbour.trips[h].begin() + tripDist(rng));
+        }
+    } else if (moveType == 1) {
+        int h = helicopterDist(rng);
+        int a = villageDist(rng);
+        vector<int> route = {a};
+        Trip trip;
+        if (makeTrip(h, route, delivered, trip) &&
+            canAddTrip(neighbour, h, trip)) {
+            neighbour.trips[h].push_back(trip);
+        }
+    } else if (moveType == 2) {
+        int h = helicopterDist(rng);
+        int a = villageDist(rng);
+        int b = villageDist(rng);
+        if (a != b) {
+            vector<int> route = {a, b};
+            Trip trip;
+            if (makeTrip(h, route, delivered, trip) &&
+                canAddTrip(neighbour, h, trip)) {
+                neighbour.trips[h].push_back(trip);
+            }
+        }
+    } else if (moveType == 3) {
+        int h = helicopterDist(rng);
+        if (!neighbour.trips[h].empty()) {
+            uniform_int_distribution<int> tripDist(
+                0, (int)neighbour.trips[h].size() - 1);
+            Trip& trip = neighbour.trips[h][tripDist(rng)];
+            if (trip.visits.size() >= 2) {
+                reverse(trip.visits.begin(), trip.visits.end());
+                trip.distance = routeDistance(h,
+                    [&]() {
+                        vector<int> route;
+                        for (const Visit& visit : trip.visits) {
+                            route.push_back(visit.village);
+                        }
+                        return route;
+                    }());
+            }
+        }
+    } else {
+        int h = helicopterDist(rng);
+        if (!neighbour.trips[h].empty()) {
+            uniform_int_distribution<int> tripDist(
+                0, (int)neighbour.trips[h].size() - 1);
+            int oldTrip = tripDist(rng);
+            int newHelicopter = helicopterDist(rng);
+            Trip trip = neighbour.trips[h][oldTrip];
+            vector<int> route;
+            for (const Visit& visit : trip.visits) {
+                route.push_back(visit.village);
+            }
+            Trip rebuilt;
+            if (makeTrip(newHelicopter, route, delivered, rebuilt) &&
+                canAddTrip(neighbour, newHelicopter, rebuilt)) {
+                neighbour.trips[h].erase(
+                    neighbour.trips[h].begin() + oldTrip);
+                neighbour.trips[newHelicopter].push_back(rebuilt);
+            }
+        }
+    }
+
+    neighbour.score = calculateScore(neighbour);
+    return neighbour;
+}
+
+Solution hillClimb() {
+    Solution current = generateInitialSolution();
+    Solution best = current;
+
+    uint32_t seed = (uint32_t)chrono::steady_clock::now()
+                                  .time_since_epoch().count();
+    mt19937 rng(seed);
+
+    double seconds = min(20.0, totalTimeMinutes * 60.0 * 0.95);
+    seconds = max(0.0, seconds);
+    auto start = chrono::steady_clock::now();
+    auto deadline = start
+        + chrono::duration_cast<chrono::steady_clock::duration>(
+              chrono::duration<double>(seconds));
+
+    int stagnation = 0;
+    while (chrono::steady_clock::now() < deadline) {
+        Solution neighbour = copyWithRandomNeighbour(current, rng);
+        neighbour.score = calculateScore(neighbour);
+        if (!validateSolution(neighbour)) {
+            ++stagnation;
+            continue;
+        }
+        if (neighbour.score > current.score + EPS) {
+            current = move(neighbour);
+            stagnation = 0;
+            if (current.score > best.score + EPS) best = current;
+        } else {
+            ++stagnation;
+            if (stagnation >= 100) {
+                current = generateInitialSolution();
+                current.score = calculateScore(current);
+                stagnation = 0;
+                if (current.score > best.score + EPS) best = current;
+            }
+        }
+    }
+
+    best.score = calculateScore(best);
+    return best;
+}
+
+bool readInput(const string& fileName) {
+    ifstream input(fileName);
+    if (!input) return false;
+
+    if (!(input >> totalTimeMinutes)) return false;
+    if (!(input >> Dmax)) return false;
+    if (!isfinite(totalTimeMinutes) || totalTimeMinutes < 0.0 ||
+        !isfinite(Dmax) || Dmax < 0.0) return false;
+
+    for (int t = 0; t < 3; ++t) {
+        if (!(input >> packets[t].weight >> packets[t].value)) return false;
+        if (!isfinite(packets[t].weight) || packets[t].weight < 0.0 ||
+            !isfinite(packets[t].value) || packets[t].value < 0.0) {
+            return false;
+        }
+    }
+
+    int cityCount = 0;
+    if (!(input >> cityCount) || cityCount < 0) return false;
+    cities.resize(cityCount);
+    for (City& city : cities) {
+        if (!(input >> city.x >> city.y)) return false;
+        if (!isfinite(city.x) || !isfinite(city.y)) return false;
+    }
+
+    int villageCount = 0;
+    if (!(input >> villageCount) || villageCount < 0) return false;
+    villages.resize(villageCount);
+    for (Village& village : villages) {
+        if (!(input >> village.x >> village.y >> village.people)) return false;
+        if (!isfinite(village.x) || !isfinite(village.y) ||
+            village.people < 0 ||
+            village.people > numeric_limits<long long>::max() / 9) {
+            return false;
+        }
+    }
+
+    int helicopterCount = 0;
+    if (!(input >> helicopterCount) || helicopterCount < 0) return false;
+    helicopters.resize(helicopterCount);
+    for (Helicopter& helicopter : helicopters) {
+        int home = 0;
+        if (!(input >> home >> helicopter.capacity
+                    >> helicopter.distanceCapacity
+                    >> helicopter.fixedCost
+                    >> helicopter.alpha)) {
+            return false;
+        }
+        if (cityCount == 0 || home < 1 || home > cityCount) return false;
+        if (!isfinite(helicopter.capacity) ||
+            helicopter.capacity < 0.0 ||
+            !isfinite(helicopter.distanceCapacity) ||
+            helicopter.distanceCapacity < 0.0 ||
+            !isfinite(helicopter.fixedCost) ||
+            helicopter.fixedCost < 0.0 ||
+            !isfinite(helicopter.alpha) ||
+            helicopter.alpha < 0.0) {
+            return false;
+        }
+        helicopter.home = home - 1;
+    }
+
+    return true;
+}
+
+bool validateSolution(const Solution& solution) {
+    if ((int)solution.trips.size() != (int)helicopters.size()) return false;
+
+    vector<array<long long, 3>> delivered(villages.size());
+
+    for (int h = 0; h < (int)helicopters.size(); ++h) {
+        double cumulative = 0.0;
+        for (const Trip& trip : solution.trips[h]) {
+            if (trip.visits.empty()) return false;
+
+            for (int t = 0; t < 3; ++t) {
+                if (trip.pickup[t] < 0) return false;
+            }
+            double pickupWeight = 0.0;
+            for (int t = 0; t < 3; ++t) {
+                pickupWeight += (double)trip.pickup[t] * packets[t].weight;
+            }
+            if (pickupWeight > helicopters[h].capacity + EPS) return false;
+
+            array<long long, 3> dropTotal = {0, 0, 0};
+            vector<int> route;
+            for (const Visit& visit : trip.visits) {
+                if (visit.village < 0 ||
+                    visit.village >= (int)villages.size()) {
+                    return false;
+                }
+                route.push_back(visit.village);
+                for (int t = 0; t < 3; ++t) {
+                    if (visit.drop[t] < 0) return false;
+                    if (visit.drop[t] > trip.pickup[t]) return false;
+                    dropTotal[t] += visit.drop[t];
+                    delivered[visit.village][t] += visit.drop[t];
+                }
+            }
+
+            for (int t = 0; t < 3; ++t) {
+                if (dropTotal[t] > trip.pickup[t]) return false;
+            }
+
+            double exactDistance = routeDistance(h, route);
+            if (fabs(exactDistance - trip.distance) > EPS) return false;
+            if (trip.distance > helicopters[h].distanceCapacity + EPS) {
+                return false;
+            }
+            cumulative += trip.distance;
+        }
+        if (cumulative > Dmax + EPS) return false;
+    }
+
+    for (int v = 0; v < (int)villages.size(); ++v) {
+        if (delivered[v][0] + delivered[v][1]
+                > 9LL * villages[v].people) {
+            return false;
+        }
+        if (delivered[v][2] > villages[v].people) return false;
+    }
+
+    double recomputed = calculateScore(solution);
+    if (fabs(recomputed - solution.score) > EPS) return false;
+    return true;
+}
+
+bool writeOutput(const string& fileName, const Solution& solution) {
+    ofstream output(fileName);
+    if (!output) return false;
+
+    for (int h = 0; h < (int)helicopters.size(); ++h) {
+        output << h + 1 << ' ' << solution.trips[h].size() << '\n';
+        for (const Trip& trip : solution.trips[h]) {
+            output << trip.pickup[0] << ' '
+                   << trip.pickup[1] << ' '
+                   << trip.pickup[2] << ' '
+                   << trip.visits.size();
+            for (const Visit& visit : trip.visits) {
+                output << ' ' << visit.village + 1
+                       << ' ' << visit.drop[0]
+                       << ' ' << visit.drop[1]
+                       << ' ' << visit.drop[2];
+            }
+            output << '\n';
+        }
+        output << -1 << '\n';
+    }
+
+    return true;
+}
+
+int main(int argc, char* argv[]) {
+    if (argc != 3) {
+        cerr << "Usage: ./main input.txt output.txt\n";
+        return 1;
+    }
+
+    if (!readInput(argv[1])) {
+        cerr << "Error: could not read or invalid input file.\n";
+        return 1;
+    }
+
+    Solution answer = hillClimb();
+    if (!validateSolution(answer)) {
+        cerr << "Error: generated solution failed validation.\n";
+        return 1;
+    }
+    if (!writeOutput(argv[2], answer)) {
+        cerr << "Error: could not write output file.\n";
+        return 1;
+    }
+
+    return 0;
+}
